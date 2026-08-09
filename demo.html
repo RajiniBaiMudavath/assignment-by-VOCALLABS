@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AI Agent Workflow Builder — Live Demo</title>
+<style>
+  :root { --border:#e5e7eb; --pending:#9ca3af; --running:#3b82f6; --paused:#f59e0b; --ok:#22c55e; --fail:#ef4444; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; background:#f9fafb; margin:0; padding:24px; color:#111827; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:#6b7280; font-size:13px; margin-bottom:20px; }
+  .grid { display:grid; grid-template-columns: 260px 1fr 340px; gap:16px; align-items:start; }
+  .card { background:#fff; border:1px solid var(--border); border-radius:10px; padding:16px; }
+  .card h3 { margin:0 0 10px; font-size:14px; text-transform:uppercase; letter-spacing:.03em; color:#374151; }
+  select, button { font:inherit; }
+  select { width:100%; padding:8px; border-radius:6px; border:1px solid var(--border); }
+  .role-badge { display:inline-block; margin-top:8px; padding:3px 8px; border-radius:999px; font-size:12px; background:#eef2ff; color:#3730a3; }
+  .quota { font-size:13px; margin-top:12px; }
+  .quota-bar { height:8px; border-radius:4px; background:#e5e7eb; overflow:hidden; margin-top:4px; }
+  .quota-fill { height:100%; background:#3b82f6; transition:width .3s; }
+  ol.steps { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:10px; }
+  .step { border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+  .step .row { display:flex; align-items:center; gap:8px; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--pending); flex-shrink:0; }
+  .step .name { font-weight:600; font-size:14px; }
+  .step .type { color:#6b7280; font-size:12px; }
+  .step .out { margin:6px 0 0 18px; font-size:12px; color:#374151; background:#f3f4f6; border-radius:6px; padding:6px 8px; font-family:ui-monospace,monospace; white-space:pre-wrap; word-break:break-word; }
+  .approve-row { margin:6px 0 0 18px; }
+  button.primary { background:#111827; color:#fff; border:none; padding:9px 16px; border-radius:6px; cursor:pointer; font-size:14px; }
+  button.primary:disabled { background:#9ca3af; cursor:not-allowed; }
+  button.approve { background:var(--paused); color:#fff; border:none; padding:6px 12px; border-radius:6px; cursor:pointer; font-size:13px; }
+  button.small { background:#fff; border:1px solid var(--border); padding:5px 10px; border-radius:6px; cursor:pointer; font-size:12px; }
+  .log { background:#0b1020; color:#d1d5db; border-radius:8px; padding:12px; font-family:ui-monospace,monospace; font-size:12.5px; height:520px; overflow-y:auto; white-space:pre-wrap; }
+  .log .l-ok { color:#4ade80; } .log .l-fail { color:#f87171; } .log .l-warn { color:#fbbf24; } .log .l-dim { color:#6b7280; } .log .l-head { color:#93c5fd; font-weight:bold; }
+  .run-status { font-size:13px; margin-bottom:10px; }
+  .pill { padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; color:#fff; }
+  .scenario-btns { display:flex; flex-direction:column; gap:6px; margin-top:10px; }
+</style>
+</head>
+<body>
+
+<h1>AI Agent Workflow Builder — Live Demo</h1>
+<div class="sub">Client-side simulation of the same engine logic (Layer 1 org+role scoping, Layer 2 step gating, retry, pause/approve, quota) — runs entirely in this page, no backend required.</div>
+
+<div class="grid">
+
+  <!-- LEFT: identity + scenario controls -->
+  <div class="card">
+    <h3>Acting as</h3>
+    <select id="userSelect"></select>
+    <div class="role-badge" id="roleBadge">—</div>
+
+    <div class="quota">
+      <div id="quotaLabel">Org A quota: 0 / 5</div>
+      <div class="quota-bar"><div class="quota-fill" id="quotaFill" style="width:0%"></div></div>
+    </div>
+
+    <h3 style="margin-top:20px;">Scripted scenario</h3>
+    <div class="scenario-btns">
+      <button class="small" onclick="scenarioStep(1)">1. Aaron (editor) triggers run</button>
+      <button class="small" onclick="scenarioStep(2)">2. Bob (Org B) tries to approve →</button>
+      <button class="small" onclick="scenarioStep(3)">3. Alice (owner) approves →</button>
+      <button class="small" onclick="scenarioStep(4)">4. Bob tries to trigger Org A →</button>
+      <button class="small" onclick="scenarioStep(5)">5. Retry demo (forced failure)</button>
+      <button class="small" onclick="resetAll()">↺ Reset everything</button>
+    </div>
+  </div>
+
+  <!-- MIDDLE: workflow -->
+  <div class="card">
+    <h3>Workflow: Support Ticket Handler (Org A)</h3>
+    <div class="run-status" id="runStatusLine">No run yet.</div>
+    <button class="primary" id="runBtn" onclick="manualTrigger()">Run workflow</button>
+    <ol class="steps" id="stepsList"></ol>
+  </div>
+
+  <!-- RIGHT: log -->
+  <div class="card">
+    <h3>Action handler log</h3>
+    <div class="log" id="log"></div>
+  </div>
+
+</div>
+
+<script>
+// ============================================================
+// In-memory store standing in for Hasura/Postgres (same shape
+// as server/src/handlers.js works against)
+// ============================================================
+const STEP_DEFS = [
+  { id:'s1', type:'llm_call', name:'Classify ticket', config:{ prompt:'Classify this support ticket' } },
+  { id:'s2', type:'http_request', name:'Look up account', config:{ url:'fake://accounts/lookup' } },
+  { id:'s3', type:'conditional_branch', name:'Is urgent?', config:{ contains:'urgent', if_true:'escalate', if_false:'queue' } },
+  { id:'s4', type:'approval_gate', name:'Manager sign-off', config:{} },
+  { id:'s5', type:'notify', name:'Ping Slack', config:{ message:'Ticket handled' } },
+];
+
+let db, ui;
+function freshState() {
+  return {
+    orgs: { orgA: { id:'orgA', name:'Org A', quota_allowed:5, quota_used:0 }, orgB: { id:'orgB', name:'Org B', quota_allowed:5, quota_used:0 } },
+    members: [
+      { org_id:'orgA', user_id:'alice', role:'owner' },
+      { org_id:'orgA', user_id:'aaron', role:'editor' },
+      { org_id:'orgB', user_id:'bob', role:'owner' },
+    ],
+    stepRuns: STEP_DEFS.map(s => ({ step:s, status:'pending', attempt:0, output:null, error:null })),
+    runStatus: null,
+    pausedIndex: null,
+    idSeq: 1,
+  };
+}
+
+const USERS = [
+  { id:'alice', label:'Alice — Org A owner' },
+  { id:'aaron', label:'Aaron — Org A editor' },
+  { id:'bob',   label:'Bob — Org B owner (no access to Org A)' },
+];
+
+function roleOf(userId, orgId) {
+  return db.members.find(m => m.user_id === userId && m.org_id === orgId)?.role ?? null;
+}
+
+// ---------------- fake step executors (mirrors server/src/executors.js) ----------------
+async function execLlmCall() {
+  await sleep(500);
+  return { stubbed:true, output_text:'[stub] would classify: "my order never arrived, please help ASAP"' };
+}
+let forceFailOnceHttp = false;
+async function execHttpRequest() {
+  await sleep(300);
+  if (forceFailOnceHttp) { forceFailOnceHttp = false; throw new Error('simulated transient network error'); }
+  return { status:200, body:{ account_id:'acct_9001', tier:'gold' } };
+}
+function execConditionalBranch(prevOutput) {
+  const text = (prevOutput?.output_text || '').toLowerCase();
+  const matched = text.includes('urgent');
+  return { branch: matched ? 'escalate' : 'queue', matched };
+}
+async function execNotify(step) {
+  await sleep(150);
+  return { delivered:true, message: step.config.message };
+}
+
+function sleep(ms){ return new Promise(r=>setTimeout(r,ms)); }
+
+// ============================================================
+// Engine — same control flow as handlers.js: executeRun,
+// runStepWithRetry, triggerWorkflowRun, approveStep, resumeRun
+// ============================================================
+const MAX_RETRIES = 1;
+
+async function runStepWithRetry(sr) {
+  let lastError;
+  for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
+    sr.status = 'running'; sr.attempt = attempt; render();
+    try {
+      let output;
+      if (sr.step.type === 'llm_call') output = await execLlmCall();
+      else if (sr.step.type === 'http_request') output = await execHttpRequest();
+      else if (sr.step.type === 'notify') output = await execNotify(sr.step);
+      return { ok:true, output };
+    } catch (err) {
+      lastError = err.message;
+      log(`   attempt ${attempt} failed: ${lastError}`, 'warn');
+      if (attempt <= MAX_RETRIES) await sleep(200);
+    }
+  }
+  return { ok:false, error:lastError };
+}
+
+async function executeRun(fromIndex, previousOutputIn) {
+  let previousOutput = previousOutputIn;
+  for (let i = fromIndex; i < db.stepRuns.length; i++) {
+    const sr = db.stepRuns[i];
+
+    if (sr.step.type === 'approval_gate') {
+      sr.status = 'paused';
+      db.runStatus = 'paused';
+      db.pausedIndex = i;
+      log(`⏸  [${sr.step.name}] paused — awaiting approval`, 'warn');
+      render();
+      return;
+    }
+
+    log(`▶  [${sr.step.name}] (${sr.step.type}) running…`);
+    const result = await runStepWithRetry(sr);
+    if (!result.ok) {
+      sr.status = 'failed'; sr.error = result.error;
+      db.runStatus = 'failed';
+      log(`❌ [${sr.step.name}] failed permanently: ${result.error}`, 'fail');
+      render();
+      return;
+    }
+    sr.status = 'succeeded'; sr.output = result.output;
+    previousOutput = result.output;
+    log(`✅ [${sr.step.name}] succeeded → ${JSON.stringify(result.output)}`, 'ok');
+    render();
+
+    if (sr.step.type === 'conditional_branch' && result.output.branch === 'queue') {
+      // demo semantics: non-urgent tickets still proceed to approval below
+    }
+  }
+  db.runStatus = 'succeeded';
+  db.orgs.orgA.quota_used += 1;
+  log(`🏁 run succeeded. Org A quota now ${db.orgs.orgA.quota_used}/${db.orgs.orgA.quota_allowed}`, 'ok');
+  render();
+}
+
+async function triggerWorkflowRun(userId) {
+  const role = roleOf(userId, 'orgA');
+  log(`\n=== triggerWorkflowRun(user=${userId}) ===`, 'head');
+  log(`Layer 1 check: ${userId}'s role in orgA = ${role ?? 'NONE'}`);
+  if (!['owner','editor'].includes(role)) {
+    log(`🚫 REJECTED (403) — not owner/editor in this org`, 'fail');
+    return;
+  }
+  const org = db.orgs.orgA;
+  if (org.quota_used >= org.quota_allowed) {
+    log(`🚫 REJECTED (402) — quota exhausted`, 'fail');
+    return;
+  }
+  db.stepRuns = STEP_DEFS.map(s => ({ step:s, status:'pending', attempt:0, output:null, error:null }));
+  db.runStatus = 'running';
+  db.pausedIndex = null;
+  log(`✔  authorized — run created`, 'ok');
+  render();
+  await executeRun(0, null);
+}
+
+async function approveStep(userId) {
+  const sr = db.stepRuns[db.pausedIndex];
+  log(`\n=== approveStep(user=${userId}) ===`, 'head');
+  if (!sr || sr.status !== 'paused') {
+    log(`🚫 REJECTED (409) — step is not awaiting approval`, 'fail');
+    return;
+  }
+  const role = roleOf(userId, 'orgA');
+  log(`Layer 2 check (mid-execution): ${userId}'s role in orgA = ${role ?? 'NONE'}`);
+  if (!['owner','editor'].includes(role)) {
+    log(`🚫 REJECTED (403) — not authorized to approve this step`, 'fail');
+    return;
+  }
+  sr.status = 'succeeded';
+  sr.output = { approved:true, by:userId };
+  db.runStatus = 'running';
+  log(`✔  approved by ${userId} — resuming run`, 'ok');
+  render();
+  await executeRun(db.pausedIndex + 1, { approved:true });
+}
+
+// ============================================================
+// UI
+// ============================================================
+function log(msg, cls) {
+  const el = document.getElementById('log');
+  const span = document.createElement('div');
+  span.textContent = msg;
+  if (cls) span.className = 'l-' + cls;
+  el.appendChild(span);
+  el.scrollTop = el.scrollHeight;
+}
+
+const STATUS_COLOR = { pending:'var(--pending)', running:'var(--running)', paused:'var(--paused)', succeeded:'var(--ok)', failed:'var(--fail)' };
+
+function render() {
+  const currentUser = document.getElementById('userSelect').value;
+  const role = roleOf(currentUser, 'orgA');
+  document.getElementById('roleBadge').textContent = role ? `role in Org A: ${role}` : 'no membership in Org A';
+
+  const org = db.orgs.orgA;
+  document.getElementById('quotaLabel').textContent = `Org A quota: ${org.quota_used} / ${org.quota_allowed}`;
+  document.getElementById('quotaFill').style.width = `${Math.min(100, org.quota_used / org.quota_allowed * 100)}%`;
+
+  const canTrigger = ['owner','editor'].includes(role);
+  const runBtn = document.getElementById('runBtn');
+  runBtn.style.display = canTrigger ? 'inline-block' : 'none';
+  runBtn.disabled = org.quota_used >= org.quota_allowed;
+
+  const statusLine = document.getElementById('runStatusLine');
+  statusLine.innerHTML = db.runStatus
+    ? `Run status: <span class="pill" style="background:${STATUS_COLOR[db.runStatus]}">${db.runStatus}</span>`
+    : 'No run yet.';
+
+  const list = document.getElementById('stepsList');
+  list.innerHTML = '';
+  for (const sr of db.stepRuns) {
+    const li = document.createElement('li');
+    li.className = 'step';
+    const color = STATUS_COLOR[sr.status] || 'var(--pending)';
+    li.innerHTML = `
+      <div class="row">
+        <span class="dot" style="background:${color}"></span>
+        <span class="name">${sr.step.name}</span>
+        <span class="type">(${sr.step.type}) — ${sr.status}${sr.attempt > 1 ? ` · attempt ${sr.attempt}` : ''}</span>
+      </div>
+      ${sr.output ? `<div class="out">${escapeHtml(JSON.stringify(sr.output))}</div>` : ''}
+      ${sr.error ? `<div class="out" style="color:#b91c1c">${escapeHtml(sr.error)}</div>` : ''}
+    `;
+    if (sr.status === 'paused') {
+      const row = document.createElement('div');
+      row.className = 'approve-row';
+      if (canTrigger) {
+        const btn = document.createElement('button');
+        btn.className = 'approve';
+        btn.textContent = 'Approve & resume';
+        btn.onclick = () => approveStep(currentUser);
+        row.appendChild(btn);
+      } else {
+        row.innerHTML = `<em style="font-size:12px;color:#92400e">Only an owner/editor in Org A can approve this.</em>`;
+      }
+      li.appendChild(row);
+    }
+    list.appendChild(li);
+  }
+}
+
+function escapeHtml(s){ return s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+
+function manualTrigger() {
+  const user = document.getElementById('userSelect').value;
+  triggerWorkflowRun(user);
+}
+
+function resetAll() {
+  db = freshState();
+  document.getElementById('log').innerHTML = '';
+  log('--- reset ---', 'dim');
+  render();
+}
+
+// ---------------- scripted scenario (mirrors demo.js) ----------------
+async function scenarioStep(n) {
+  const setUser = (id) => { document.getElementById('userSelect').value = id; render(); };
+  if (n === 1) { setUser('aaron'); await triggerWorkflowRun('aaron'); }
+  if (n === 2) { setUser('bob'); await approveStep('bob'); }
+  if (n === 3) { setUser('alice'); await approveStep('alice'); }
+  if (n === 4) { setUser('bob'); await triggerWorkflowRun('bob'); }
+  if (n === 5) {
+    setUser('alice');
+    forceFailOnceHttp = true;
+    await triggerWorkflowRun('alice');
+    if (db.runStatus === 'paused') await approveStep('alice');
+  }
+}
+
+// ---------------- init ----------------
+const sel = document.getElementById('userSelect');
+USERS.forEach(u => { const o = document.createElement('option'); o.value = u.id; o.textContent = u.label; sel.appendChild(o); });
+sel.addEventListener('change', render);
+resetAll();
+</script>
+</body>
+</html>
